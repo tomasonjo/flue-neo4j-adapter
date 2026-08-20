@@ -8,7 +8,7 @@ The adapter implements Flue's complete persistence contract:
 - fenced, ordered, append-only canonical conversation streams;
 - optional conversation fold checkpoints;
 - immutable attachment bytes with digest verification;
-- Flue format-version stamping and legacy format adoption.
+- Flue format-version stamping and adapter-schema validation.
 
 It stores Flue runtime state, not your application's business graph. Flue still requires one live Node owner for each agent instance; sharing Neo4j across replicas does not enable active-active execution of one instance.
 
@@ -126,7 +126,7 @@ Changing the namespace selects an empty logical store; it does not migrate or co
 
 ## Stored graph model
 
-The adapter creates constraints for these labels and adds supporting indexes for queue and stream access:
+The adapter creates constraints for these labels and supporting indexes for global queue access:
 
 | Label | Purpose |
 | --- | --- |
@@ -139,7 +139,33 @@ The adapter creates constraints for these labels and adds supporting indexes for
 | `FlueConversationFoldCheckpoint` | Replay acceleration cache |
 | `FlueAttachment` | Immutable external attachment bytes |
 
-All logical identities use constrained synthetic keys containing the namespace. The submission and stream stores take write locks before testing lifecycle predicates, and multi-node changes use one managed transaction.
+Containment and lineage are represented by relationships:
+
+| Pattern | Meaning |
+| --- | --- |
+| `(stream)-[:HAS_BATCH]->(batch)` | Canonical batches owned by a conversation stream |
+| `(stream)-[:HAS_CHECKPOINT]->(checkpoint)` | Current replay checkpoint for a stream |
+| `(stream)-[:HAS_ATTACHMENT]->(attachment)` | Attachments associated with an existing stream |
+| `(submission)-[:HAS_CHUNK]->(chunk)` | Oversized payload chunks owned by a submission |
+| `(submission)-[:FOR_STREAM]->(stream)` | Submission work targeting an agent conversation |
+| `(submission)-[:JOINS]->(host)` | A queued submission absorbed by a live host submission |
+| `(submission)-[:PRODUCED {attemptId}]->(batch)` | Attempt that produced a canonical batch |
+
+The relationships are authoritative for batch paths, checkpoint paths, chunk ownership,
+joined-submission lineage, and produced-batch ownership, so those values are not duplicated
+as child-node properties. `namespace` remains on every node because it is the isolation,
+corruption-detection, and cleanup key. Submission `sessionKey`, `status`, and `sequence`
+remain properties because Flue's global durable queue needs indexed access to them.
+
+Attachments retain `streamPath` because Flue's attachment-store contract permits independent
+puts before a stream exists; `HAS_ATTACHMENT` is added immediately when the stream exists or
+when it is later created.
+
+All logical identities use constrained synthetic keys containing the namespace. The submission
+and stream stores take write locks before testing lifecycle predicates, and multi-node changes
+use one managed transaction. Fresh namespaces are stamped directly with adapter schema version
+`2`. Earlier property-based stores are rejected rather than migrated; select a new namespace or
+clear the old store.
 
 ## Test
 
@@ -151,7 +177,8 @@ npm run check:types
 npm run build
 ```
 
-The integration suite runs Flue's three official adapter contract suites against a real Neo4j database:
+The integration suite runs Flue's three official adapter contract suites plus relationship-shape
+and old-schema rejection tests against a real Neo4j database:
 
 ```sh
 FLUE_NEO4J_TEST_URI=neo4j://localhost:7687 \

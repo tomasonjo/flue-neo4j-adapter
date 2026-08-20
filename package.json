@@ -49,6 +49,6 @@
     "build": "tsdown",
     "check:types": "tsc --noEmit",
     "test": "vitest run",
-    "test:integration": "vitest run test/contract.test.ts"
+    "test:integration": "vitest run test/contract.test.ts test/graph-schema.test.ts"
   }
 }

@@ -4,7 +4,9 @@ import {
   assertSupportedFlueFormatVersion,
 } from '@flue/runtime/adapter';
 import { LABELS, first, storageKey } from './internal.js';
-import type { Neo4jRunner } from './runner.js';
+import type { Neo4jRunner, Neo4jTransaction } from './runner.js';
+
+const ADAPTER_SCHEMA_VERSION = '2';
 
 const schemaStatements = [
   'CREATE CONSTRAINT flue_meta_key IF NOT EXISTS FOR (n:FlueMeta) REQUIRE n.key IS UNIQUE',
@@ -17,10 +19,7 @@ const schemaStatements = [
   'CREATE CONSTRAINT flue_attachment_key IF NOT EXISTS FOR (n:FlueAttachment) REQUIRE n.key IS UNIQUE',
   'CREATE INDEX flue_submission_status_sequence IF NOT EXISTS FOR (n:FlueSubmission) ON (n.namespace, n.status, n.sequence)',
   'CREATE INDEX flue_submission_session_status_sequence IF NOT EXISTS FOR (n:FlueSubmission) ON (n.namespace, n.sessionKey, n.status, n.sequence)',
-  'CREATE INDEX flue_submission_joined_into IF NOT EXISTS FOR (n:FlueSubmission) ON (n.namespace, n.joinedInto)',
   'CREATE INDEX flue_submission_lease IF NOT EXISTS FOR (n:FlueSubmission) ON (n.namespace, n.status, n.leaseExpiresAt)',
-  'CREATE INDEX flue_batch_path_offset IF NOT EXISTS FOR (n:FlueConversationBatch) ON (n.namespace, n.path, n.offset)',
-  'CREATE INDEX flue_chunk_submission_order IF NOT EXISTS FOR (n:FlueSubmissionChunk) ON (n.namespace, n.submissionId, n.itemId, n.index)',
 ] as const;
 
 export async function ensureSchema(runner: Neo4jRunner, namespace: string): Promise<void> {
@@ -33,90 +32,123 @@ export async function ensureSchema(runner: Neo4jRunner, namespace: string): Prom
   await runner.transaction(async (tx) => {
     const metaKey = storageKey(namespace, 'format_version');
     const legacyMetaKey = storageKey(namespace, 'schema_version');
-    const existing = first(
+    let format = first(
       await tx.query(
         `CYPHER 25
          MATCH (m:FlueMeta {key: $key})
-         RETURN m.value AS value`,
+         RETURN m.value AS value,
+                m.adapterSchemaVersion AS adapterSchemaVersion`,
         { key: metaKey },
       ),
     );
 
-    if (existing?.value !== null && existing?.value !== undefined) {
-      assertSupportedFlueFormatVersion(String(existing.value));
-      return;
-    }
-
-    const legacy = first(
-      await tx.query(
-        `CYPHER 25
-         MATCH (m:FlueMeta {key: $key})
-         RETURN m.value AS value`,
-        { key: legacyMetaKey },
-      ),
-    );
-    if (legacy?.value !== null && legacy?.value !== undefined) {
-      if (String(legacy.value) !== '8') {
-        throw new PersistedFormatVersionError({
-          storedVersion: String(legacy.value),
-          supportedVersion: FLUE_FORMAT_VERSION,
-        });
-      }
-      const adopted = first(
+    if (format?.value === null || format?.value === undefined) {
+      const legacy = first(
         await tx.query(
           `CYPHER 25
-           MATCH (legacy:FlueMeta {key: $legacyKey})
-           DELETE legacy
-           MERGE (current:FlueMeta {key: $currentKey})
-             ON CREATE SET current.namespace = $namespace,
-                           current.name = 'format_version',
-                           current.value = $version
-           RETURN current.value AS value`,
-          {
-            legacyKey: legacyMetaKey,
-            currentKey: metaKey,
-            namespace,
-            version: String(FLUE_FORMAT_VERSION),
-          },
+           MATCH (m:FlueMeta {key: $key})
+           RETURN m.value AS value`,
+          { key: legacyMetaKey },
         ),
       );
-      assertSupportedFlueFormatVersion(String(adopted?.value));
-      return;
-    }
 
-    for (const label of LABELS) {
-      if (label === 'FlueMeta') continue;
-      const populated = first(
-        await tx.query(
-          `CYPHER 25
-           MATCH (n:${label} {namespace: $namespace})
-           RETURN count(n) > 0 AS populated`,
-          { namespace },
-        ),
-      );
-      if (populated?.populated === true) {
-        throw new PersistedFormatVersionError({
-          storedVersion: 'unversioned',
-          supportedVersion: FLUE_FORMAT_VERSION,
-        });
+      if (legacy?.value !== null && legacy?.value !== undefined) {
+        if (String(legacy.value) !== '8') {
+          throw new PersistedFormatVersionError({
+            storedVersion: String(legacy.value),
+            supportedVersion: FLUE_FORMAT_VERSION,
+          });
+        }
+        if (await hasPersistedData(tx, namespace)) {
+          throw unsupportedAdapterSchema(namespace, 'legacy');
+        }
+
+        // Flue's adapter contract requires adoption of its historical empty-store
+        // metadata stamp. No application data or adapter schema is migrated.
+        format = first(
+          await tx.query(
+            `CYPHER 25
+             MATCH (legacy:FlueMeta {key: $legacyKey})
+             DELETE legacy
+             MERGE (current:FlueMeta {key: $currentKey})
+               ON CREATE SET current.namespace = $namespace,
+                             current.name = 'format_version',
+                             current.value = $version,
+                             current.adapterSchemaVersion = $adapterSchemaVersion
+             RETURN current.value AS value,
+                    current.adapterSchemaVersion AS adapterSchemaVersion`,
+            {
+              legacyKey: legacyMetaKey,
+              currentKey: metaKey,
+              namespace,
+              version: String(FLUE_FORMAT_VERSION),
+              adapterSchemaVersion: ADAPTER_SCHEMA_VERSION,
+            },
+          ),
+        );
+      } else {
+        if (await hasPersistedData(tx, namespace)) {
+          throw new PersistedFormatVersionError({
+            storedVersion: 'unversioned',
+            supportedVersion: FLUE_FORMAT_VERSION,
+          });
+        }
+
+        format = first(
+          await tx.query(
+            `CYPHER 25
+             MERGE (m:FlueMeta {key: $key})
+               ON CREATE SET m.namespace = $namespace,
+                             m.name = 'format_version',
+                             m.value = $version,
+                             m.adapterSchemaVersion = $adapterSchemaVersion
+             RETURN m.value AS value,
+                    m.adapterSchemaVersion AS adapterSchemaVersion`,
+            {
+              key: metaKey,
+              namespace,
+              version: String(FLUE_FORMAT_VERSION),
+              adapterSchemaVersion: ADAPTER_SCHEMA_VERSION,
+            },
+          ),
+        );
       }
     }
 
+    assertSupportedFlueFormatVersion(String(format?.value));
+    if (String(format?.adapterSchemaVersion) !== ADAPTER_SCHEMA_VERSION) {
+      throw unsupportedAdapterSchema(namespace, format?.adapterSchemaVersion);
+    }
+  });
+}
+
+async function hasPersistedData(
+  tx: Neo4jTransaction,
+  namespace: string,
+): Promise<boolean> {
+  for (const label of LABELS) {
+    if (label === 'FlueMeta') continue;
     const row = first(
       await tx.query(
         `CYPHER 25
-         MERGE (m:FlueMeta {key: $key})
-           ON CREATE SET m.namespace = $namespace,
-                         m.name = 'format_version',
-                         m.value = $version
-         RETURN m.value AS value`,
-        {
-          key: metaKey,
-          namespace,
-          version: String(FLUE_FORMAT_VERSION),
-        },
+         MATCH (n:${label} {namespace: $namespace})
+         RETURN count(n) > 0 AS populated`,
+        { namespace },
       ),
     );
-    assertSupportedFlueFormatVersion(String(row?.value));
-  });
+    if (row?.populated === true) return true;
+  }
+  return false;
+}
+
+function unsupportedAdapterSchema(namespace: string, storedVersion: unknown): TypeError {
+  const version =
+    storedVersion === null || storedVersion === undefined
+      ? 'unversioned'
+      : String(storedVersion);
+  return new TypeError(
+    `Neo4j Flue namespace "${namespace}" uses unsupported adapter schema ` +
+      `"${version}"; this adapter requires schema ${ADAPTER_SCHEMA_VERSION}. ` +
+      'Use a fresh namespace or clear the old store.',
+  );
 }

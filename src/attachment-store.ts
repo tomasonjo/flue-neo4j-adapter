@@ -42,6 +42,11 @@ export class Neo4jAttachmentStore implements AttachmentStore {
                          a.conversationId = $conversationId,
                          a.bytes = $bytes,
                          a.createdAt = toInteger($createdAt)
+         WITH a
+         OPTIONAL MATCH (stream:FlueConversationStream {key: $streamKey})
+         FOREACH (_ IN CASE WHEN stream IS NULL THEN [] ELSE [1] END |
+           MERGE (stream)-[:HAS_ATTACHMENT]->(a)
+         )
          RETURN a.mimeType AS mimeType,
                 a.byteSize AS byteSize,
                 a.digest AS digest,
@@ -49,6 +54,7 @@ export class Neo4jAttachmentStore implements AttachmentStore {
                 a.bytes AS bytes`,
         {
           key: this.attachmentKey(input.streamPath, input.attachment.id),
+          streamKey: this.streamKey(input.streamPath),
           namespace: this.namespace,
           streamPath: input.streamPath,
           attachmentId: input.attachment.id,
@@ -103,6 +109,10 @@ export class Neo4jAttachmentStore implements AttachmentStore {
 
   private attachmentKey(streamPath: string, attachmentId: string): string {
     return storageKey(this.namespace, 'attachment', streamPath, attachmentId);
+  }
+
+  private streamKey(streamPath: string): string {
+    return storageKey(this.namespace, 'stream', streamPath);
   }
 }
 

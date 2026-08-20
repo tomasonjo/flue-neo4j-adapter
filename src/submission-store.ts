@@ -7,6 +7,7 @@ import {
   createDispatchAgentSubmissionInput,
   hydratePersistedSubmissionAttachments,
   isSubmissionPayload,
+  parseSessionStorageKey,
 } from '@flue/runtime/adapter';
 import type {
   AgentDispatchAdmission,
@@ -45,7 +46,10 @@ const submissionProjection = (alias = 's') => `
   ${alias}.inputAppliedAt AS inputAppliedAt,
   ${alias}.abortRequestedAt AS abortRequestedAt,
   ${alias}.startedAt AS startedAt,
-  ${alias}.joinedInto AS joinedInto,
+  head(COLLECT {
+    MATCH (${alias})-[:JOINS]->(joinedHost:FlueSubmission)
+    RETURN joinedHost.submissionId
+  }) AS joinedInto,
   ${alias}.error AS error,
   ${alias}.settledAt AS settledAt,
   ${alias}.attemptCount AS attemptCount,
@@ -339,8 +343,7 @@ export class Neo4jSubmissionStore implements AgentSubmissionStore {
            MATCH (s:FlueSubmission {key: $key})
            SET s.revision = coalesce(s.revision, 0) + 1
            WITH s
-           OPTIONAL MATCH (host:FlueSubmission {namespace: $namespace})
-           WHERE host.submissionId = s.joinedInto
+           OPTIONAL MATCH (s)-[:JOINS]->(host:FlueSubmission)
            FOREACH (_ IN CASE WHEN host IS NULL THEN [] ELSE [1] END |
              SET host.revision = coalesce(host.revision, 0) + 1
            )
@@ -363,7 +366,6 @@ export class Neo4jSubmissionStore implements AgentSubmissionStore {
                   s.settlementRecord AS record`,
           {
             key: this.submissionKey(attempt.submissionId),
-            namespace: this.namespace,
             attemptId: attempt.attemptId,
             recordId: settlement.recordId,
             record: data,
@@ -527,14 +529,16 @@ export class Neo4jSubmissionStore implements AgentSubmissionStore {
         const updated = await tx.query(
           `CYPHER 25
            MATCH (s:FlueSubmission {key: $key})
+           MATCH (host:FlueSubmission {key: $hostKey})
            SET s.revision = coalesce(s.revision, 0) + 1
-           WITH s
+           WITH s, host
            WHERE s.status = 'queued'
-           SET s.status = 'joining', s.joinedInto = $hostSubmissionId
+           SET s.status = 'joining'
+           MERGE (s)-[:JOINS]->(host)
            RETURN s.submissionId AS submissionId`,
           {
             key: this.submissionKey(submission.submissionId),
-            hostSubmissionId: host.submissionId,
+            hostKey: this.submissionKey(host.submissionId),
           },
         );
         if (updated.length === 0) break;
@@ -559,10 +563,10 @@ export class Neo4jSubmissionStore implements AgentSubmissionStore {
          SET host.revision = coalesce(host.revision, 0) + 1
          WITH host
          WHERE host.status = 'running' AND host.attemptId = $attemptId
-         MATCH (s:FlueSubmission {key: $submissionKey})
+         MATCH (s:FlueSubmission {key: $submissionKey})-[:JOINS]->(host)
          SET s.revision = coalesce(s.revision, 0) + 1
-         WITH host, s
-         WHERE s.status = 'joining' AND s.joinedInto = host.submissionId
+         WITH s
+         WHERE s.status = 'joining'
          SET s.status = 'joined', s.inputAppliedAt = coalesce(s.inputAppliedAt, toInteger($now))
          RETURN s.submissionId AS submissionId`,
         {
@@ -587,11 +591,12 @@ export class Neo4jSubmissionStore implements AgentSubmissionStore {
          SET host.revision = coalesce(host.revision, 0) + 1
          WITH host
          WHERE host.status = 'running' AND host.attemptId = $attemptId
-         MATCH (s:FlueSubmission {key: $submissionKey})
+         MATCH (s:FlueSubmission {key: $submissionKey})-[join:JOINS]->(host)
          SET s.revision = coalesce(s.revision, 0) + 1
-         WITH host, s
-         WHERE s.status = 'joining' AND s.joinedInto = host.submissionId
-         SET s.status = 'queued', s.joinedInto = null, s.inputAppliedAt = null
+         WITH s, join
+         WHERE s.status = 'joining'
+         SET s.status = 'queued', s.inputAppliedAt = null
+         DELETE join
          RETURN s.submissionId AS submissionId`,
         {
           hostKey: this.submissionKey(host.submissionId),
@@ -607,11 +612,13 @@ export class Neo4jSubmissionStore implements AgentSubmissionStore {
     return this.runner.transaction(async (tx) => {
       const rows = await tx.query(
         `CYPHER 25
-         MATCH (s:FlueSubmission {namespace: $namespace, joinedInto: $hostSubmissionId})
+         MATCH (s:FlueSubmission)-[:JOINS]->(
+           :FlueSubmission {key: $hostKey}
+         )
          WHERE s.status IN ['joining', 'joined']
          RETURN ${submissionProjection()}
          ORDER BY s.sequence ASC`,
-        { namespace: this.namespace, hostSubmissionId },
+        { hostKey: this.submissionKey(hostSubmissionId) },
       );
       return this.parseOperationalRows(rows, 'active', tx);
     });
@@ -681,29 +688,25 @@ export class Neo4jSubmissionStore implements AgentSubmissionStore {
   ): Promise<void> {
     await tx.query(
       `CYPHER 25
-       MATCH (s:FlueSubmission {
-         namespace: $namespace,
-         joinedInto: $hostSubmissionId,
-         status: 'joined'
-       })
+       MATCH (s:FlueSubmission {status: 'joined'})-[:JOINS]->(
+         :FlueSubmission {key: $hostKey}
+       )
        SET s.status = 'settled',
            s.settledAt = toInteger($now),
            s.error = $error,
            s.revision = coalesce(s.revision, 0) + 1`,
-      { namespace: this.namespace, hostSubmissionId, now: Date.now(), error },
+      { hostKey: this.submissionKey(hostSubmissionId), now: Date.now(), error },
     );
     await tx.query(
       `CYPHER 25
-       MATCH (s:FlueSubmission {
-         namespace: $namespace,
-         joinedInto: $hostSubmissionId,
-         status: 'joining'
-       })
+       MATCH (s:FlueSubmission {status: 'joining'})-[join:JOINS]->(
+         :FlueSubmission {key: $hostKey}
+       )
        SET s.status = 'queued',
-           s.joinedInto = null,
            s.inputAppliedAt = null,
-           s.revision = coalesce(s.revision, 0) + 1`,
-      { namespace: this.namespace, hostSubmissionId },
+           s.revision = coalesce(s.revision, 0) + 1
+       DELETE join`,
+      { hostKey: this.submissionKey(hostSubmissionId) },
     );
   }
 
@@ -739,6 +742,11 @@ export class Neo4jSubmissionStore implements AgentSubmissionStore {
                    counter.value = nextSequence,
                    s.createdToken = null
              )
+             WITH s
+             OPTIONAL MATCH (stream:FlueConversationStream {key: $streamKey})
+             FOREACH (_ IN CASE WHEN stream IS NULL THEN [] ELSE [1] END |
+               MERGE (s)-[:FOR_STREAM]->(stream)
+             )
              RETURN s.submissionId AS submissionId`,
             {
               key: this.submissionKey(row.submissionId),
@@ -747,6 +755,7 @@ export class Neo4jSubmissionStore implements AgentSubmissionStore {
               token,
               submissionId: row.submissionId,
               sessionKey: row.sessionKey,
+              streamKey: this.streamKeyForSession(row.sessionKey),
               kind: row.kind,
               payload: row.payload,
               acceptedAt: row.acceptedAt,
@@ -776,16 +785,15 @@ export class Neo4jSubmissionStore implements AgentSubmissionStore {
   ): Promise<SubmissionChunkRow[]> {
     const rows = await runner.query(
       `CYPHER 25
-       MATCH (c:FlueSubmissionChunk {
-         namespace: $namespace,
-         submissionId: $submissionId
-       })
+       MATCH (:FlueSubmission {key: $submissionKey})-[:HAS_CHUNK]->(
+         c:FlueSubmissionChunk
+       )
        RETURN c.itemId AS itemId,
               c.index AS chunkIndex,
               c.count AS chunkCount,
               c.data AS data
        ORDER BY c.itemId ASC, c.index ASC`,
-      { namespace: this.namespace, submissionId },
+      { submissionKey: this.submissionKey(submissionId) },
     );
     return rows.map((row) => ({
       itemId: stringValue(row.itemId, 'submission chunk item id'),
@@ -802,27 +810,27 @@ export class Neo4jSubmissionStore implements AgentSubmissionStore {
   ): Promise<void> {
     await tx.query(
       `CYPHER 25
-       MATCH (c:FlueSubmissionChunk {
-         namespace: $namespace,
-         submissionId: $submissionId
-       })
-       DELETE c`,
-      { namespace: this.namespace, submissionId },
+       MATCH (:FlueSubmission {key: $submissionKey})-[hasChunk:HAS_CHUNK]->(
+         c:FlueSubmissionChunk
+       )
+       DELETE hasChunk, c`,
+      { submissionKey: this.submissionKey(submissionId) },
     );
     if (chunks.length === 0) return;
     await tx.query(
       `CYPHER 25
+       MATCH (submission:FlueSubmission {key: $submissionKey})
        UNWIND $chunks AS chunk
        CREATE (c:FlueSubmissionChunk {key: chunk.key})
        SET c.namespace = $namespace,
-           c.submissionId = $submissionId,
            c.itemId = chunk.itemId,
            c.index = toInteger(chunk.index),
            c.count = toInteger(chunk.count),
-           c.data = chunk.data`,
+           c.data = chunk.data
+       CREATE (submission)-[:HAS_CHUNK]->(c)`,
       {
+        submissionKey: this.submissionKey(submissionId),
         namespace: this.namespace,
-        submissionId,
         chunks: chunks.map((chunk) => ({
           key: storageKey(this.namespace, 'submission_chunk', submissionId, chunk.itemId, chunk.index),
           itemId: chunk.itemId,
@@ -968,6 +976,16 @@ export class Neo4jSubmissionStore implements AgentSubmissionStore {
 
   private submissionKey(submissionId: string): string {
     return storageKey(this.namespace, 'submission', submissionId);
+  }
+
+  private streamKeyForSession(sessionKey: string): string | null {
+    const identity = parseSessionStorageKey(sessionKey);
+    if (!identity) return null;
+    return storageKey(
+      this.namespace,
+      'stream',
+      `agents/${identity.agentName}/${identity.instanceId}`,
+    );
   }
 }
 

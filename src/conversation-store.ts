@@ -3,11 +3,13 @@ import {
   ConversationStreamStoreError,
   DEFAULT_READ_LIMIT,
   MAX_READ_LIMIT,
+  SUBMISSION_HARNESS_NAME,
+  SUBMISSION_SESSION_NAME,
   StreamListenerRegistry,
   clampLimit,
+  createSessionStorageKey,
   formatOffset,
   parseOffset,
-  parseSessionStorageKey,
 } from '@flue/runtime/adapter';
 import type {
   ConversationFoldCheckpoint,
@@ -38,31 +40,55 @@ export class Neo4jConversationStreamStore implements ConversationStreamStore {
   ) {}
 
   async createStream(path: string, identity: ConversationStreamIdentity): Promise<void> {
-    const identityJson = JSON.stringify(identity);
     const row = first(
       await this.runner.query(
         `CYPHER 25
          MERGE (s:FlueConversationStream {key: $key})
            ON CREATE SET s.namespace = $namespace,
                          s.path = $path,
-                         s.identityJson = $identityJson,
+                         s.agentName = $agentName,
+                         s.instanceId = $instanceId,
                          s.nextOffset = 0,
                          s.producerId = null,
                          s.producerEpoch = 0,
                          s.nextProducerSequence = 0,
                          s.incarnation = $incarnation,
                          s.revision = 0
-         RETURN s.identityJson AS identityJson`,
+         WITH s
+         OPTIONAL MATCH (submission:FlueSubmission {
+           namespace: $namespace,
+           sessionKey: $sessionKey
+         })
+         FOREACH (_ IN CASE WHEN submission IS NULL THEN [] ELSE [1] END |
+           MERGE (submission)-[:FOR_STREAM]->(s)
+         )
+         WITH DISTINCT s
+         OPTIONAL MATCH (attachment:FlueAttachment {
+           namespace: $namespace,
+           streamPath: $path
+         })
+         FOREACH (_ IN CASE WHEN attachment IS NULL THEN [] ELSE [1] END |
+           MERGE (s)-[:HAS_ATTACHMENT]->(attachment)
+         )
+         RETURN DISTINCT s.agentName AS agentName,
+                         s.instanceId AS instanceId`,
         {
           key: this.streamKey(path),
           namespace: this.namespace,
           path,
-          identityJson,
+          agentName: identity.agentName,
+          instanceId: identity.instanceId,
+          sessionKey: createSessionStorageKey(
+            identity.agentName,
+            identity.instanceId,
+            SUBMISSION_HARNESS_NAME,
+            SUBMISSION_SESSION_NAME,
+          ),
           incarnation: `inc_${randomUUID()}`,
         },
       ),
     );
-    if (row?.identityJson !== identityJson) {
+    if (row?.agentName !== identity.agentName || row.instanceId !== identity.instanceId) {
       this.fail('create', path, 'Stream identity conflicts.');
     }
   }
@@ -119,7 +145,8 @@ export class Neo4jConversationStreamStore implements ConversationStreamStore {
           `CYPHER 25
            MATCH (s:FlueConversationStream {key: $key})
            SET s.revision = coalesce(s.revision, 0) + 1
-           RETURN s.identityJson AS identityJson,
+           RETURN s.agentName AS agentName,
+                  s.instanceId AS instanceId,
                   s.nextOffset AS nextOffset,
                   s.producerId AS producerId,
                   s.producerEpoch AS producerEpoch,
@@ -141,10 +168,12 @@ export class Neo4jConversationStreamStore implements ConversationStreamStore {
         await tx.query(
           `CYPHER 25
            MATCH (b:FlueConversationBatch {key: $key})
+           MATCH (:FlueConversationStream)-[:HAS_BATCH]->(b)
+           OPTIONAL MATCH (submission:FlueSubmission)-[produced:PRODUCED]->(b)
            RETURN b.offset AS offset,
                   b.data AS data,
-                  b.submissionId AS submissionId,
-                  b.attemptId AS attemptId`,
+                  submission.submissionId AS submissionId,
+                  produced.attemptId AS attemptId`,
           {
             key: this.producerSequenceKey(
               input.path,
@@ -176,11 +205,9 @@ export class Neo4jConversationStreamStore implements ConversationStreamStore {
         this.fail('append', input.path, 'Producer sequence is not the next expected value.');
       }
 
-      const identity = parseIdentity(meta.identityJson, input.path);
       await this.assertSubmissionAuthorization(
         tx,
         input.path,
-        identity,
         input.submission,
         input.records,
       );
@@ -190,16 +217,20 @@ export class Neo4jConversationStreamStore implements ConversationStreamStore {
         `CYPHER 25
          CREATE (b:FlueConversationBatch {key: $key})
          SET b.namespace = $namespace,
-             b.path = $path,
              b.offset = toInteger($offset),
              b.producerId = $producerId,
              b.producerEpoch = toInteger($producerEpoch),
              b.producerSequence = toInteger($producerSequence),
-             b.data = $data,
-             b.submissionId = $submissionId,
-             b.attemptId = $attemptId
+             b.data = $data
          WITH b
          MATCH (s:FlueConversationStream {key: $streamKey})
+         MERGE (s)-[:HAS_BATCH]->(b)
+         WITH s, b
+         OPTIONAL MATCH (submission:FlueSubmission)
+         WHERE $submissionKey IS NOT NULL AND submission.key = $submissionKey
+         FOREACH (_ IN CASE WHEN submission IS NULL THEN [] ELSE [1] END |
+           MERGE (submission)-[:PRODUCED {attemptId: $attemptId}]->(b)
+         )
          SET s.nextOffset = s.nextOffset + 1,
              s.nextProducerSequence = s.nextProducerSequence + 1
          RETURN b.offset AS offset`,
@@ -211,14 +242,16 @@ export class Neo4jConversationStreamStore implements ConversationStreamStore {
             input.producerSequence,
           ),
           streamKey: this.streamKey(input.path),
+          submissionKey:
+            input.submission === undefined
+              ? null
+              : this.submissionKey(input.submission.submissionId),
           namespace: this.namespace,
-          path: input.path,
           offset,
           producerId: input.producerId,
           producerEpoch: input.producerEpoch,
           producerSequence: input.producerSequence,
           data,
-          submissionId: input.submission?.submissionId ?? null,
           attemptId: input.submission?.attemptId ?? null,
         },
       );
@@ -250,14 +283,15 @@ export class Neo4jConversationStreamStore implements ConversationStreamStore {
     const limit = clampLimit(options?.limit, DEFAULT_READ_LIMIT, MAX_READ_LIMIT);
     const rows = await this.runner.query(
       `CYPHER 25
-       MATCH (b:FlueConversationBatch {namespace: $namespace, path: $path})
+       MATCH (:FlueConversationStream {key: $streamKey})-[:HAS_BATCH]->(
+         b:FlueConversationBatch
+       )
        WHERE b.offset > toInteger($start)
        RETURN b.offset AS offset, b.data AS data
        ORDER BY b.offset ASC
        LIMIT toInteger($limit)`,
       {
-        namespace: this.namespace,
-        path,
+        streamKey: this.streamKey(path),
         start,
         limit: limit + 1,
       },
@@ -278,7 +312,8 @@ export class Neo4jConversationStreamStore implements ConversationStreamStore {
       await this.runner.query(
         `CYPHER 25
          MATCH (s:FlueConversationStream {key: $key})
-         RETURN s.identityJson AS identityJson,
+         RETURN s.agentName AS agentName,
+                s.instanceId AS instanceId,
                 s.nextOffset AS nextOffset,
                 s.producerId AS producerId,
                 s.producerEpoch AS producerEpoch,
@@ -289,7 +324,7 @@ export class Neo4jConversationStreamStore implements ConversationStreamStore {
     );
     if (!row) return null;
     return {
-      identity: parseIdentity(row.identityJson, path),
+      identity: parseIdentity(row, path),
       incarnation: stringValue(row.incarnation, 'stream incarnation'),
       nextOffset: formatOffset(integer(row.nextOffset, 'next stream offset') - 1),
       producerId: optionalString(row.producerId, 'producer id') ?? null,
@@ -308,17 +343,18 @@ export class Neo4jConversationStreamStore implements ConversationStreamStore {
   async putFoldCheckpoint(path: string, checkpoint: ConversationFoldCheckpoint): Promise<void> {
     await this.runner.query(
       `CYPHER 25
+       MATCH (stream:FlueConversationStream {key: $streamKey})
        MERGE (c:FlueConversationFoldCheckpoint {key: $key})
        SET c.namespace = $namespace,
-           c.path = $path,
            c.headOffset = $headOffset,
            c.incarnation = $incarnation,
            c.formatVersion = toInteger($formatVersion),
-           c.data = $data`,
+           c.data = $data
+       MERGE (stream)-[:HAS_CHECKPOINT]->(c)`,
       {
+        streamKey: this.streamKey(path),
         key: this.checkpointKey(path),
         namespace: this.namespace,
-        path,
         headOffset: checkpoint.offset,
         incarnation: checkpoint.incarnation,
         formatVersion: checkpoint.formatVersion,
@@ -334,12 +370,14 @@ export class Neo4jConversationStreamStore implements ConversationStreamStore {
     const row = first(
       await this.runner.query(
         `CYPHER 25
-         MATCH (c:FlueConversationFoldCheckpoint {key: $key})
+         MATCH (:FlueConversationStream {key: $streamKey})-[:HAS_CHECKPOINT]->(
+           c:FlueConversationFoldCheckpoint {key: $key}
+         )
          RETURN c.headOffset AS headOffset,
                 c.incarnation AS incarnation,
                 c.formatVersion AS formatVersion,
                 c.data AS data`,
-        { key: this.checkpointKey(path) },
+        { streamKey: this.streamKey(path), key: this.checkpointKey(path) },
       ),
     );
     if (!row) return null;
@@ -361,7 +399,6 @@ export class Neo4jConversationStreamStore implements ConversationStreamStore {
   private async assertSubmissionAuthorization(
     tx: Neo4jTransaction,
     path: string,
-    identity: ConversationStreamIdentity,
     submission: { submissionId: string; attemptId: string } | undefined,
     records: readonly ConversationRecord[],
   ): Promise<void> {
@@ -391,7 +428,9 @@ export class Neo4jConversationStreamStore implements ConversationStreamStore {
           await tx.query(
             `CYPHER 25
              MATCH (s:FlueSubmission {key: $key})
-             RETURN s.status AS status, s.joinedInto AS joinedInto`,
+             OPTIONAL MATCH (s)-[:JOINS]->(host:FlueSubmission)
+             RETURN s.status AS status,
+                    host.submissionId AS joinedInto`,
             { key: this.submissionKey(record.submissionId) },
           ),
         );
@@ -412,18 +451,20 @@ export class Neo4jConversationStreamStore implements ConversationStreamStore {
     const row = first(
       await tx.query(
         `CYPHER 25
-         MATCH (s:FlueSubmission {key: $key})
+         MATCH (s:FlueSubmission {key: $key})-[:FOR_STREAM]->(
+           :FlueConversationStream {key: $streamKey}
+         )
          SET s.revision = coalesce(s.revision, 0) + 1
          RETURN s.status AS status,
                 s.attemptId AS attemptId,
-                s.sessionKey AS sessionKey,
                 s.settlementRecordId AS settlementRecordId,
                 s.settlementRecord AS settlementRecord`,
-        { key: this.submissionKey(submission.submissionId) },
+        {
+          key: this.submissionKey(submission.submissionId),
+          streamKey: this.streamKey(path),
+        },
       ),
     );
-    const sessionIdentity =
-      typeof row?.sessionKey === 'string' ? parseSessionStorageKey(row.sessionKey) : undefined;
     const terminalizingSettlement =
       row?.status === 'terminalizing' &&
       records.length === 1 &&
@@ -435,10 +476,7 @@ export class Neo4jConversationStreamStore implements ConversationStreamStore {
     if (
       !row ||
       (row.status !== 'running' && !terminalizingSettlement) ||
-      row.attemptId !== submission.attemptId ||
-      !sessionIdentity ||
-      sessionIdentity.agentName !== identity.agentName ||
-      sessionIdentity.instanceId !== identity.instanceId
+      row.attemptId !== submission.attemptId
     ) {
       this.fail(
         'append',
@@ -481,14 +519,16 @@ export class Neo4jConversationStreamStore implements ConversationStreamStore {
   }
 }
 
-function parseIdentity(value: unknown, path: string): ConversationStreamIdentity {
-  const identity = JSON.parse(stringValue(value, 'stream identity')) as Partial<ConversationStreamIdentity>;
-  if (typeof identity.agentName !== 'string' || typeof identity.instanceId !== 'string') {
+function parseIdentity(
+  row: Record<string, unknown>,
+  path: string,
+): ConversationStreamIdentity {
+  if (typeof row.agentName !== 'string' || typeof row.instanceId !== 'string') {
     throw new ConversationStreamStoreError({
       operation: 'get_meta',
       path,
       reason: 'Persisted stream identity is malformed.',
     });
   }
-  return { agentName: identity.agentName, instanceId: identity.instanceId };
+  return { agentName: row.agentName, instanceId: row.instanceId };
 }

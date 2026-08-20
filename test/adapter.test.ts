@@ -6,8 +6,12 @@ function fakeRunner() {
   const close = vi.fn(async () => undefined);
   const query: Neo4jQuery = vi.fn(async (cypher) => {
     if (cypher.includes('count(n) > 0 AS populated')) return [{ populated: false }];
-    if (cypher.includes('RETURN current.value AS value')) return [{ value: '1' }];
-    if (cypher.includes("m.name = 'format_version'")) return [{ value: '1' }];
+    if (cypher.includes('RETURN current.value AS value')) {
+      return [{ value: '1', adapterSchemaVersion: '2' }];
+    }
+    if (cypher.includes("m.name = 'format_version'")) {
+      return [{ value: '1', adapterSchemaVersion: '2' }];
+    }
     if (cypher.includes('RETURN m.value AS value')) return [];
     return [];
   });
