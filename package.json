@@ -1,0 +1,54 @@
+{
+  "name": "flue-neo4j-adapter",
+  "version": "0.1.0",
+  "description": "Neo4j-backed durable persistence adapter for Flue",
+  "type": "module",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tomasonjo/flue-neo4j-adapter.git"
+  },
+  "homepage": "https://github.com/tomasonjo/flue-neo4j-adapter#readme",
+  "bugs": {
+    "url": "https://github.com/tomasonjo/flue-neo4j-adapter/issues"
+  },
+  "keywords": [
+    "flue",
+    "neo4j",
+    "adapter",
+    "persistence",
+    "agents"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.mts",
+      "import": "./dist/index.mjs"
+    }
+  },
+  "main": "./dist/index.mjs",
+  "types": "./dist/index.d.mts",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "dependencies": {
+    "@flue/runtime": "2.0.3"
+  },
+  "devDependencies": {
+    "@types/node": "^24.3.0",
+    "neo4j-driver": "^6.2.0",
+    "tsdown": "^0.22.7",
+    "typescript": "^7.0.2",
+    "vitest": "^4.1.6"
+  },
+  "scripts": {
+    "build": "tsdown",
+    "check:types": "tsc --noEmit",
+    "test": "vitest run",
+    "test:integration": "vitest run test/contract.test.ts"
+  }
+}
